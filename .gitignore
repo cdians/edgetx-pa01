@@ -33,3 +33,24 @@ __pycache__/
 output/
 *.dmg
 .devcontainer/devcontainer-lock.json
+
+# Local tooling / agent workspace
+/.workbuddy/
+
+# Local simulator settings (paths are machine-specific)
+/simu-settings/
+
+# Local build artifacts (release zip, logs)
+/*.zip
+/pa01_sd/LOGS/
+/pa01_sd/SCREENSHOTS/
+/FCLOG.TXT
+
+# Official EdgeTX SD card payload (large, fetch separately)
+/pa01_sd/SOUNDS/
+/pa01_sd/THEMES/
+/pa01_sd/WIDGETS/
+
+# NES ROMs stay local (copyright); keep the folder readme
+/pa01_sd/fc/*
+!/pa01_sd/fc/readme.txt

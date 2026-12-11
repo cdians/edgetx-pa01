@@ -69,6 +69,10 @@ extern task_handle_t cliTaskId;
 
 void tasksStart();
 
+#if defined(PCBPA01)
+void setMenusTaskFast(bool fast);
+#endif
+
 extern volatile uint16_t timeForcePowerOffPressed;
 inline void resetForcePowerOffRequest()
 {

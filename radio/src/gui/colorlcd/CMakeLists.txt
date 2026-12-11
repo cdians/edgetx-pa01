@@ -99,6 +99,7 @@ set(GUI_SRC
   radio/radio_version.cpp
   radio/radio_gps_tool.cpp
   radio/radio_mic_recorder.cpp
+  radio/radio_fcsim.cpp
   )
 
 macro(add_gui_src src)

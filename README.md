@@ -1,6 +1,6 @@
 # PA01 定制固件（中文）
 
-基于 [EdgeTX](https://github.com/EdgeTX/edgetx) 的**非官方**定制分支，面向 **FlySky PALADIN EV（PA01）** 遥控器。在官方源码基础上**重做了主界面顶栏、状态区、页面标题与组件配色（深色主题）**，扩展了 **RGB 灯效场景引擎**，并提供配套的中文 Lua 配置工具与定制 SD 卡内容。
+基于 [EdgeTX](https://github.com/EdgeTX/edgetx) 的**非官方**定制分支，面向 **FlySky PALADIN EV（PA01）** 遥控器。在官方源码基础上**重做了主界面顶栏、状态区、页面标题与组件配色（深色主题）**，扩展了 **RGB 灯效场景引擎**，并内置了 **FC（NES / 红白机）模拟器**，附带配套的中文 Lua 配置工具与定制 SD 卡内容。
 
 > 本仓库与 FlySky、EdgeTX 官方均无关联，详见文末「免责声明」。
 
@@ -74,10 +74,99 @@
 - **充电灯效**：同一状态下 RGB 灯带由场景引擎接管，按配置里的「充电中 / 已充满」场景显示灯效，充满后自动切换到「已充满」。
 - 上电瞬间会先播放约 3 秒「开机」场景，随后进入充电场景。
 
-### 5. 构建脚本
+### 5. FC 模拟器（内置 NES / 红白机）
+
+- 工具菜单新增 **FC Simulator** 入口（`radio/src/gui/colorlcd/radio/radio_fcsim.{cpp,h}`）。
+- 移植 **InfoNES** 核心到 PA01：`radio/src/targets/pa01/nes/`（`InfoNES.cpp`、`K6502.cpp`、`InfoNES_pAPU.cpp`、mapper 0-5）。
+- 支持 `0/1/2/3/4/5` 号 mapper：NROM、MMC1、UxROM、CNROM、MMC3、MMC5。
+- 256×240 原生分辨率居中显示，左右各 32px 侧栏显示 **LCD FPS** 与 **NES FPS**。
+- 物理按键/摇杆可自由映射到 8 个 NES 按键，配置保存在 `/RADIO/fc-controls.cfg`。
+- 大缓冲区（CPU RAM、PPU RAM、Sprite RAM、Mapper DRAM）放入 8MB SDRAM，`.disk_cache` 一并从 AXI SRAM 迁出，为模拟器腾出 RAM_D1。
+
+### 6. 构建脚本
 
 - `build_pa01_cn.cmd`：PA01 + 简体中文固件构建脚本
 - `build_pa01.cmd`、`build_simu_*.cmd`：英文固件与本机模拟器构建脚本
+- `启动PA01模拟器_本地改动.cmd` / `启动PA01模拟器_原版.cmd`：一键启动 PC 模拟器（本地改动版 / 官方原版）
+
+---
+
+## FC 模拟器使用说明
+
+### 准备工作
+
+1. 在 SD 卡根目录创建 `fc/` 文件夹（仓库中已带一个说明文件：`pa01_sd/fc/readme.txt`）。
+2. 把 `.nes` ROM 拷进去（可再建子目录分类，模拟器支持目录浏览）。
+3. 只支持 `.nes`：不支持 `.fds`、`.unf`、`.zip`、IPS 补丁；ROM 不随仓库分发。
+
+### 启动
+
+```
+主菜单 → 工具（Tools） → FC Simulator
+```
+
+进入后是文件浏览器，用方向键选 ROM，按 ENT 开始游戏。
+
+| 位置 | 操作 | 结果 |
+| --- | --- | --- |
+| ROM 列表 | ENT | 载入并全屏运行该 ROM |
+| ROM 列表 | 长按 RTN | 退出工具，回到工具菜单 |
+| ROM 列表 | 长按 P> | 打开「Controls」按键映射页 |
+| 游戏中 | 长按 RTN | 停止模拟器，回到 ROM 列表 |
+| 游戏中 | 长按 P> | 无效（游戏中按键全部交给 NES） |
+
+> 游戏运行时短按 RTN 不会退出，避免误触丢失进度；必须**长按** RTN。屏幕右下角会提示 `Hold RTN ROMs`。
+
+### 默认按键映射
+
+NES 手柄位序为 `A B SELECT START UP DOWN LEFT RIGHT`，出厂默认：
+
+| NES 按键 | PA01 物理输入 |
+| --- | --- |
+| A | 开关 **SE**（拨到下方） |
+| B | 开关 **SF**（拨到下方） |
+| SELECT | 短按 **P>**（PageDown） |
+| START | 短按 **MDL** |
+| UP / DOWN / LEFT / RIGHT | 摇杆上 / 下 / 左 / 右 |
+
+摇杆使用校准后的 `-1024..1024` 量程，死区 **400**（约 39%），避免漂移误触发方向。若油门通道配置为「右手油门」，方向键自动改用**右摇杆**（`inputMappingGetThrottle()`），无需手动切换。
+
+### 自定义按键（Controls 页）
+
+在 ROM 列表长按 **P>** 进入：
+
+- 8 行，每行一个 NES 按键，可选值：`Unbound`、`SE`、`SF`、`ENT`、`P<`、`P>`、`MDL`、`Stick up`、`Stick down`、`Stick left`、`Stick right`。
+- **Defaults**：恢复出厂映射（不写盘，需再按 Save）。
+- **Save**：写入 `/RADIO/fc-controls.cfg` 并立即生效；写盘失败会弹窗提示。
+- 配置文件为 12 字节二进制（magic `FCP1` + 8 字节映射）。文件缺失、长度不符、magic 不符或映射值越界时自动回退到出厂映射，不会因坏配置启动失败。
+
+### 画面与性能提示
+
+游戏界面左右两侧各有一条 32px 侧栏：
+
+| 文字 | 含义 |
+| --- | --- |
+| `LCD xx FPS` | 屏幕实际刷新率 |
+| `NES xx FPS` | 模拟器实际执行帧率（目标 60） |
+
+- 面板为 SPI 屏，刷新远低于 60Hz，因此**模拟器时间与屏幕刷新解耦**：CPU 按真实时间以 60fps 推进，画面帧率独立统计。
+- 单帧追赶上限 50ms，卡顿后不会一次性补算大量帧造成「快进」。
+- 游戏运行时 `menusTask` 周期从 50ms 临时降到 **5ms**，保证按键响应；退出时恢复。
+- 无声音输出（APU 接口已桩接，音频通道未接入 PA01 codec）。
+
+### 兼容性与限制
+
+| 项 | 说明 |
+| --- | --- |
+| Mapper | 0/1/2/3/4/5（NROM / MMC1 / UxROM / CNROM / MMC3 / MMC5） |
+| PRG ROM | ≤ 64 × 16KB（1MB） |
+| CHR ROM | ≤ 128 × 8KB（1MB）；CHR-RAM 卡带按 8KB 零填充处理 |
+| Trainer | 512 字节 trainer 自动跳过 |
+| 存档 | 不支持电池存档回写；SRAM 仅在本次运行内有效，退出即丢失 |
+| 音频 | 无 |
+| 画面 | 4:3 拉伸由面板像素决定，无缩放/滤镜，无金手指 |
+
+若 ROM 载入失败（文件不存在、非 `NES\x1a` 头、尺寸超限、内存不足），会弹出 `Unable to load ROM`，不会破坏当前界面。
 
 ---
 
@@ -145,6 +234,8 @@ build\pa01-cn\firmware.uf2
 
 脚本中的路径为作者本机路径，请按实际情况修改。
 
+FC 模拟器源码随 PA01 target 自动编译（`radio/src/targets/pa01/CMakeLists.txt` 中的 `nes/` 源文件列表），仅在 `PCBPA01` 构建中生效；其他机型与 PC 模拟器构建不受影响。
+
 ---
 
 ## SD 卡内容
@@ -152,9 +243,11 @@ build\pa01-cn\firmware.uf2
 `pa01_sd/` 中收录了**定制部分**：
 
 - `RADIO/ledfx.cfg`：灯效配置
+- `RADIO/fc-controls.cfg`：FC 模拟器按键映射（首次保存后生成）
 - `SCRIPTS/TOOLS/ledfx.lua`：灯效配置工具
 - `SCRIPTS/`：随卡附带的 Lua 脚本
 - `IMAGES/`、`MODELS/`、`TEMPLATES/`：机型图片、模型与模板
+- `fc/`：FC 模拟器 ROM 目录（仅含说明文件，ROM 需自行放入）
 
 `SOUNDS/`、`THEMES/`、`WIDGETS/` 为 EdgeTX 官方 SD 卡内容，体积较大，未纳入仓库，请从 EdgeTX 官方 SD 包获取后合并使用。
 
@@ -165,9 +258,10 @@ build\pa01-cn\firmware.uf2
 1. 本固件为个人/社区兴趣项目，**非 FlySky 官方、非 EdgeTX 官方发布**，与上述公司及项目无任何隶属或背书关系。
 2. 刷写非官方固件存在风险，可能导致设备无法启动、数据丢失或失去保修。**请自行评估风险，后果自负**。
 3. 部分灯效依赖 PA01 特定 RGB 灯带硬件，其他机型不保证可用。
-4. 使用本固件即表示你已知悉并接受上述风险；作者不对任何直接或间接损失承担责任。
-5. 请遵守当地关于无线电设备与发射功率的法律法规。
+4. FC 模拟器仅供个人在自有设备上怀旧娱乐；**ROM 版权归各自权利人所有，本仓库不提供、不分发任何 ROM**，使用者应自行确保其所用 ROM 的合法性。
+5. 使用本固件即表示你已知悉并接受上述风险；作者不对任何直接或间接损失承担责任。
+6. 请遵守当地关于无线电设备与发射功率的法律法规。
 
 ## 许可证
 
-本项目基于 EdgeTX，遵循 **GNU General Public License v2.0** 发布，保留原项目全部版权声明。
+本项目基于 EdgeTX，遵循 **GNU General Public License v2.0** 发布，保留原项目全部版权声明。FC 模拟器核心为 InfoNES（GPLv2）。

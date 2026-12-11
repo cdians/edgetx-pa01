@@ -29,12 +29,14 @@
 
 _stext_iram = LOADADDR(.iram);
 
-/* Disk cache buffers */
+/* Disk cache buffers. Kept out of RAM_D1: NES emulator buffers plus
+ * EdgeTX .bss otherwise exceed the 512K AXI SRAM. SDRAM has 8MB and
+ * this is a software cache (no DMA), so it is safe here. */
 .disk_cache (NOLOAD) :
 {
   . = ALIGN(4);
   *(.disk_cache)
-} > RAM_D1
+} > SDRAM
 
 /* Extra DMA section */
 .dram (NOLOAD) :

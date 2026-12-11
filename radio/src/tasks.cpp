@@ -53,6 +53,12 @@ mutex_handle_t audioMutex;
 
 #define MENU_TASK_PERIOD (50)  // 50ms
 
+#if defined(PCBPA01)
+static bool menusTaskFast = false;
+
+void setMenusTaskFast(bool fast) { menusTaskFast = fast; }
+#endif
+
 #if defined(COLORLCD) && defined(CLI)
 bool perMainEnabled = true;
 #endif
@@ -97,7 +103,11 @@ static void menusTask()
 #endif
     DEBUG_TIMER_STOP(debugTimerPerMain);
 
+#if defined(PCBPA01)
+    sleep_until(&next_tick, menusTaskFast ? 5 : MENU_TASK_PERIOD);
+#else
     sleep_until(&next_tick, MENU_TASK_PERIOD);
+#endif
     resetForcePowerOffRequest();
   }
 

@@ -30,6 +30,7 @@
 #include "radio_spectrum_analyser.h"
 #include "radio_gps_tool.h"
 #include "radio_mic_recorder.h"
+#include "radio_fcsim.h"
 #include "standalone_lua.h"
 #include "etx_lv_theme.h"
 #include "lib_file.h"
@@ -351,6 +352,10 @@ void RadioToolsPage::rebuild(Window* window)
 
 #if defined(PDM_CLOCK)
   tools.emplace_back(ToolEntry{STR_MIC_RECORDER, "", run_mic_recorder});
+#endif
+
+#if defined(PCBPA01)
+  tools.emplace_back(ToolEntry{"FC Simulator", "", [](const std::string&) { new RadioFcSim(); }});
 #endif
 
 #if defined(LUA)

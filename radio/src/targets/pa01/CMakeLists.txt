@@ -189,3 +189,14 @@ endif()
 
 # Make malloc() thread-safe
 add_definitions(-DTHREADSAFE_MALLOC)
+
+# FC Simulator (InfoNES core, PA01 only)
+include_directories(${RADIO_SRC_DIR}/targets/pa01/nes)
+set(SRC
+  ${SRC}
+  targets/pa01/nes/InfoNES.cpp
+  targets/pa01/nes/InfoNES_Mapper.cpp
+  targets/pa01/nes/InfoNES_pAPU.cpp
+  targets/pa01/nes/K6502.cpp
+  targets/pa01/nes/nes_system.cpp
+)
