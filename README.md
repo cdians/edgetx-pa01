@@ -16,6 +16,12 @@
 | --- | --- | --- |
 | ![场景列表](design/ledfx_scenes.png) | ![场景编辑](design/ledfx_edit.png) | ![颜色设置](design/ledfx_ui.png) |
 
+| FC 模拟器 ROM 列表 | FC 模拟器运行中 |
+| --- | --- |
+| ![FC ROM 列表](design/fcsim_roms.jpg) | ![FC 运行中](design/fcsim_game.png) |
+
+> FC 模拟器实机画面：左侧 `LCD FPS` 为面板刷新率，右侧 `NES FPS` 为模拟器帧率。
+
 ---
 
 ## 主要改动
