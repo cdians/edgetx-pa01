@@ -1,6 +1,6 @@
 # PA01 定制固件（中文）
 
-基于 [EdgeTX](https://github.com/EdgeTX/edgetx) 的**非官方**定制分支，面向 **FlySky PALADIN EV（PA01）** 遥控器。在官方源码基础上**重做了主界面顶栏、状态区、页面标题与组件配色（深色主题）**，扩展了 **RGB 灯效场景引擎**，并内置了 **FC（NES / 红白机）模拟器**，附带配套的中文 Lua 配置工具与定制 SD 卡内容。
+基于 [EdgeTX](https://github.com/EdgeTX/edgetx) **3.1** 源码的**非官方**定制分支，面向 **FlySky PALADIN EV（PA01）** 遥控器。在官方源码基础上**重做了主界面顶栏、状态区、页面标题与组件配色（深色主题）**，扩展了 **RGB 灯效场景引擎**，并内置了 **FC（NES / 红白机）模拟器**，附带配套的中文 Lua 配置工具与定制 SD 卡内容。
 
 > 本仓库与 FlySky、EdgeTX 官方均无关联，详见文末「免责声明」。
 
@@ -112,6 +112,8 @@
 - 支持 `0/1/2/3/4/5` 号 mapper：NROM、MMC1、UxROM、CNROM、MMC3、MMC5。
 - 256×240 原生分辨率居中显示，左右各 32px 侧栏显示 **LCD FPS** 与 **NES FPS**。
 - 物理按键/摇杆可自由映射到 8 个 NES 按键，配置保存在 `/RADIO/fc-controls.cfg`。
+- **APU 音频**：5 个声道（Pulse×2 / Triangle / Noise / DPCM）实时合成，经 PA01 音频队列与系统音量输出，可在 Controls 页开关。
+- **电池存档**：自动写回 `<ROM同名>.sav`（运行中每 2s + 退出前），带 `.tmp`/`.bak` 兄弟切换，掉电不会写坏原档。
 - 大缓冲区（CPU RAM、PPU RAM、Sprite RAM、Mapper DRAM）放入 8MB SDRAM，`.disk_cache` 一并从 AXI SRAM 迁出，为模拟器腾出 RAM_D1。
 
 ### 6. 构建脚本
@@ -166,10 +168,11 @@ NES 手柄位序为 `A B SELECT START UP DOWN LEFT RIGHT`，出厂默认：
 
 在 ROM 列表长按 **P>** 进入：
 
-- 8 行，每行一个 NES 按键，可选值：`Unbound`、`SE`、`SF`、`ENT`、`P<`、`P>`、`MDL`、`Stick up`、`Stick down`、`Stick left`、`Stick right`。
-- **Defaults**：恢复出厂映射（不写盘，需再按 Save）。
+- **Sound**：`Off` / `On`，控制模拟器音频输出（默认 `On`）。
+- 8 行按键映射，每行一个 NES 按键，可选值：`Unbound`、`SE`、`SF`、`ENT`、`P<`、`P>`、`MDL`、`Stick up`、`Stick down`、`Stick left`、`Stick right`。
+- **Defaults**：恢复出厂映射与声音开启（不写盘，需再按 Save）。
 - **Save**：写入 `/RADIO/fc-controls.cfg` 并立即生效；写盘失败会弹窗提示。
-- 配置文件为 12 字节二进制（magic `FCP1` + 8 字节映射）。文件缺失、长度不符、magic 不符或映射值越界时自动回退到出厂映射，不会因坏配置启动失败。
+- 配置文件为 13 字节二进制（magic `FCP1` + 8 字节映射 + 1 字节声音开关）。旧的 12 字节文件仍可读，声音按默认开启处理；文件缺失、长度不符、magic 不符或映射值越界时整体回退出厂设置，不会因坏配置启动失败。
 
 ### 画面与性能提示
 
@@ -181,9 +184,19 @@ NES 手柄位序为 `A B SELECT START UP DOWN LEFT RIGHT`，出厂默认：
 | `NES xx FPS` | 模拟器实际执行帧率（目标 60） |
 
 - 面板为 SPI 屏，刷新远低于 60Hz，因此**模拟器时间与屏幕刷新解耦**：CPU 按真实时间以 60fps 推进，画面帧率独立统计。
-- 单帧追赶上限 50ms，卡顿后不会一次性补算大量帧造成「快进」。
+- 卡顿积压上限 **150ms**，单次回调最多补 **3 帧**，避免一次性补算造成「快进」；欠下的时间会分散到后续回调慢慢还。
 - 游戏运行时 `menusTask` 周期从 50ms 临时降到 **5ms**，保证按键响应；退出时恢复。
-- 无声音输出（APU 接口已桩接，音频通道未接入 PA01 codec）。
+- **音频**：APU 以 NES 时钟实时合成，按 `AUDIO_SAMPLE_RATE` 重采样后送入 PA01 音频队列（与语音提示共享 mixer 与系统音量）。队列低水位时做波形拼接拉伸，卡顿不会爆音或跳变；`Sound=Off` 时完全不入队。
+
+### 存档
+
+| 项 | 说明 |
+| --- | --- |
+| 文件 | 与 ROM 同目录同名 `.sav`，如 `fc/Game.nes` → `fc/Game.sav` |
+| 触发 | 运行中每 2s 检查脏页写回；长按 RTN 停止、关闭工具、退出页面时各写一次 |
+| 安全 | 先写 `.tmp` → 旧档改名 `.bak` → `.tmp` 转正 → 删 `.bak`；掉电残留时下次启动自动从 `.bak` 恢复 |
+| 容量 | 按卡带头 SRAM 声明（默认 8KB；mapper 5 用 WRAM 容量，最大 64KB） |
+| 失败 | 读档失败提示 `Unable to read cartridge save`；写回失败提示 `Unable to save game to SD` |
 
 ### 兼容性与限制
 
@@ -193,8 +206,8 @@ NES 手柄位序为 `A B SELECT START UP DOWN LEFT RIGHT`，出厂默认：
 | PRG ROM | ≤ 64 × 16KB（1MB） |
 | CHR ROM | ≤ 128 × 8KB（1MB）；CHR-RAM 卡带按 8KB 零填充处理 |
 | Trainer | 512 字节 trainer 自动跳过 |
-| 存档 | 不支持电池存档回写；SRAM 仅在本次运行内有效，退出即丢失 |
-| 音频 | 无 |
+| 存档 | 支持电池存档，自动 `.sav`（见上节）；不支持即时存档/读档 |
+| 音频 | 支持，单声道 44.1kHz 输出（与系统音量共用） |
 | 画面 | 4:3 拉伸由面板像素决定，无缩放/滤镜，无金手指 |
 
 若 ROM 载入失败（文件不存在、非 `NES\x1a` 头、尺寸超限、内存不足），会弹出 `Unable to load ROM`，不会破坏当前界面。
