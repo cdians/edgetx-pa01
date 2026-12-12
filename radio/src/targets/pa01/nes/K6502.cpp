@@ -144,6 +144,12 @@ BYTE NMI_Wiring;
 
 // The number of the clocks that it passed
 WORD g_wPassedClocks;
+static unsigned completedStepCycles;
+
+unsigned K6502_GetCycles()
+{
+  return completedStepCycles + g_wPassedClocks;
+}
 
 // A table for the test
 BYTE g_byTestTable[ 256 ];
@@ -326,6 +332,7 @@ void K6502_Reset()
 
   // Reset Passed Clocks
   g_wPassedClocks = 0;
+  completedStepCycles = 0;
 }
 
 /*===================================================================*/
@@ -1096,6 +1103,7 @@ void K6502_Step( WORD wClocks )
 
   // Correct the number of the clocks
   g_wPassedClocks -= wClocks;
+  completedStepCycles += wClocks;
 }
 
 // Addressing Op.

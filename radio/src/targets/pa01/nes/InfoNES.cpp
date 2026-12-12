@@ -382,6 +382,7 @@ int InfoNES_Reset()
 
   // Clear RAM
   InfoNES_MemorySet( RAM, 0, sizeof RAM );
+  InfoNES_MemorySet( SRAM, 0, sizeof SRAM );
 
   // Reset frame skip and frame count
   FrameSkip = 0;

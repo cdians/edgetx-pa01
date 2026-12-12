@@ -20,7 +20,9 @@
 
 struct ApuEvent_t ApuEventQueue[ APU_EVENT_MAX ];
 int  cur_event;
-WORD entertime;
+// Register writes need the cycle within the whole frame, including steps
+// across scanlines. The CPU's per-step carry alone only spans a scanline.
+static unsigned frameStartCycle;
 
 /*-------------------------------------------------------------------*/
 /*   APU Register Write Functions                                    */
@@ -29,7 +31,8 @@ WORD entertime;
 #define APU_WRITEFUNC(name, evtype) \
 void ApuWrite##name(WORD addr, BYTE value) \
 { \
-  ApuEventQueue[cur_event].time = entertime - g_wPassedClocks; \
+  if (cur_event >= APU_EVENT_MAX) return; \
+  ApuEventQueue[cur_event].time = K6502_GetCycles() - frameStartCycle; \
   ApuEventQueue[cur_event].type = APUET_W_##evtype; \
   ApuEventQueue[cur_event].data = value; \
   cur_event++; \
@@ -103,39 +106,107 @@ int ApuQuality;
 
 DWORD ApuPulseMagic;
 DWORD ApuTriangleMagic;
-DWORD ApuNoiseMagic;
 unsigned int ApuSamplesPerSync;
 unsigned int ApuCyclesPerSample;
 unsigned int ApuSampleRate;
-DWORD ApuCycleRate;
 
 struct ApuQualityData_t 
 {
   DWORD pulse_magic;
   DWORD triangle_magic;
-  DWORD noise_magic;
   unsigned int samples_per_sync;
   unsigned int cycles_per_sample;
   unsigned int sample_rate;
-  DWORD cycle_rate;
 } ApuQual[] = {
-	{ 0xa2567000, 0xa2567000, 0xa2567000, 183, 164, 11025, 1062658 },
-	{ 0x512b3800, 0x512b3800, 0x512b3800, 367,  82, 22050, 531329 },
-  { 0x289d9c00, 0x289d9c00, 0x289d9c00, 735,  41, 44100, 265664 },
+  { 0xa2567000, 0xa2567000, 183, 164, 11025 },
+  { 0x512b3800, 0x512b3800, 367,  82, 22050 },
+  { 0x289d9c00, 0x289d9c00, 735,  41, 44100 },
 };
+
+struct ApuFrameClock {
+  unsigned phase = 0;
+
+  bool tick(unsigned rate)
+  {
+    phase += rate;
+    if (phase < ApuSampleRate) return false;
+    phase -= ApuSampleRate;
+    return true;
+  }
+};
+
+struct ApuEnvelope {
+  unsigned divider = 0;
+  unsigned decay = 0;
+  bool restart = false;
+
+  void clock(BYTE control)
+  {
+    if (restart) {
+      restart = false;
+      decay = 15;
+    } else if (divider) {
+      --divider;
+      return;
+    } else if (decay) {
+      --decay;
+    } else if (control & 0x20) {
+      decay = 15;
+    }
+    divider = control & 0x0f;
+  }
+
+  unsigned volume(BYTE control) const
+  {
+    return control & 0x10 ? control & 0x0f : decay;
+  }
+};
+
+struct ApuSweep {
+  unsigned divider = 0;
+  bool reload = false;
+
+  static int target(int period, BYTE control, int negateBias)
+  {
+    const int delta = period >> (control & 7);
+    return control & 0x08 ? period - delta - negateBias : period + delta;
+  }
+
+  bool clock(DWORD& period, BYTE control, int negateBias)
+  {
+    const int next = target(period, control, negateBias);
+    const bool update = divider == 0 && (control & 0x80) && (control & 7) &&
+                        period >= 8 && next >= 0 && next <= 0x7ff;
+    if (!divider || reload) {
+      divider = (control >> 4) & 7;
+      reload = false;
+    } else {
+      --divider;
+    }
+    if (update) period = next;
+    return update;
+  }
+};
+
+static ApuEnvelope pulse1Envelope, pulse2Envelope, noiseEnvelope;
+static ApuSweep pulse1Sweep, pulse2Sweep;
+static ApuFrameClock pulse1Quarter, pulse2Quarter, noiseQuarter;
+static ApuFrameClock pulse1Half, pulse2Half, noiseHalf;
+
+static DWORD pulseStep(DWORD period)
+{
+  return period < 8 ? 0 : (ApuPulseMagic / (period + 1)) * 2;
+}
 
 /*-------------------------------------------------------------------*/
 /*  Rectangle Wave #1 resources                                      */
 /*-------------------------------------------------------------------*/
 BYTE ApuC1a, ApuC1b, ApuC1c, ApuC1d;
 
-BYTE* ApuC1Wave;
+const BYTE* ApuC1Wave;
 DWORD ApuC1Skip;
 DWORD ApuC1Index;
-DWORD ApuC1EnvPhase;
-BYTE  ApuC1EnvVol;
 BYTE  ApuC1Atl;
-DWORD ApuC1SweepPhase;
 DWORD ApuC1Freq;   
 
 /*-------------------------------------------------------------------*/
@@ -143,26 +214,28 @@ DWORD ApuC1Freq;
 /*-------------------------------------------------------------------*/
 BYTE ApuC2a, ApuC2b, ApuC2c, ApuC2d;
 
-BYTE* ApuC2Wave;
+const BYTE* ApuC2Wave;
 DWORD ApuC2Skip;
 DWORD ApuC2Index;
-DWORD ApuC2EnvPhase;
-BYTE  ApuC2EnvVol;
 BYTE  ApuC2Atl;   
-DWORD ApuC2SweepPhase;
 DWORD ApuC2Freq;   
 
 /*-------------------------------------------------------------------*/
 /*  Triangle Wave resources                                          */
 /*-------------------------------------------------------------------*/
-BYTE ApuC3a, ApuC3b, ApuC3c, ApuC3d;
+static BYTE ApuC3a, ApuC3b, ApuC3c, ApuC3d;
 
 DWORD ApuC3Skip;
 DWORD ApuC3Index;
 BYTE  ApuC3Atl;
-DWORD ApuC3Llc;                             /* Linear Length Counter */
-BYTE  ApuC3WriteLatency;
-BYTE  ApuC3CounterStarted;
+static unsigned ApuC3Llc;                   /* Linear Length Counter */
+static unsigned trianglePeriod()
+{
+  return ((ApuC3d & 7) << 8) | ApuC3c;
+}
+
+static bool triangleReload;
+static ApuFrameClock triangleQuarter, triangleHalf;
 
 /*-------------------------------------------------------------------*/
 /*  Noise resources                                                  */
@@ -170,18 +243,12 @@ BYTE  ApuC3CounterStarted;
 BYTE ApuC4a, ApuC4b, ApuC4c, ApuC4d;
 
 DWORD ApuC4Sr;                                     /* Shift register */
-DWORD ApuC4Fdc;                          /* Frequency divide counter */
-DWORD ApuC4Skip;
-DWORD ApuC4Index;
+static int noiseTimer;
 BYTE  ApuC4Atl;
-BYTE  ApuC4EnvVol;
-DWORD ApuC4EnvPhase;
 
 /*-------------------------------------------------------------------*/
 /*  DPCM resources                                                   */
 /*-------------------------------------------------------------------*/
-BYTE  ApuC5Reg[4];
-BYTE  ApuC5Enable;
 BYTE  ApuC5Looping;
 BYTE  ApuC5CurByte;
 BYTE  ApuC5DpcmValue;
@@ -195,48 +262,11 @@ int   ApuC5DmaLength, ApuC5CacheDmaLength;
 /*-------------------------------------------------------------------*/
 /*  Wave Data                                                        */
 /*-------------------------------------------------------------------*/
-BYTE pulse_25[0x20] = {
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-};
-
-BYTE pulse_50[0x20] = {
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-};
-
-BYTE pulse_75[0x20] = {
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x00, 0x00, 0x00, 0x00,
-  0x00, 0x00, 0x00, 0x00,
-};
-
-BYTE pulse_87[0x20] = {
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x11, 0x11, 0x11, 0x11,
-  0x00, 0x00, 0x00, 0x00,
+static constexpr BYTE pulseWaves[4][8] = {
+  { 0, 17,  0,  0,  0,  0,  0,  0},
+  { 0, 17, 17,  0,  0,  0,  0,  0},
+  { 0, 17, 17, 17, 17,  0,  0,  0},
+  {17,  0,  0, 17, 17, 17, 17, 17},
 };
 
 BYTE triangle_50[0x20] = {
@@ -250,25 +280,13 @@ BYTE triangle_50[0x20] = {
   0x3f, 0x2f, 0x1f, 0x0f,
 };
 
-BYTE *pulse_waves[4] = {
-  pulse_87, pulse_75, pulse_50, pulse_25,
-};
-
 /*-------------------------------------------------------------------*/
 /*  Active Time Left Data                                            */
 /*-------------------------------------------------------------------*/
 BYTE ApuAtl[0x20] = 
 {
-  5, 127, 10, 1, 19,  2, 40,  3, 80,  4, 30,  5, 7,  6, 13,  7,
-  6,   8, 12, 9, 24, 10, 48, 11, 96, 12, 36, 13, 8, 14, 16, 15,
-};
-
-/*-------------------------------------------------------------------*/
-/* Frequency Limit of Rectangle Channels                             */
-/*-------------------------------------------------------------------*/
-WORD ApuFreqLimit[8] = 
-{
-   0x3FF, 0x555, 0x666, 0x71C, 0x787, 0x7C1, 0x7E0, 0x7F0
+  10, 254, 20,  2, 40,  4, 80,  6, 160,  8, 60, 10, 14, 12, 26, 14,
+  12,  16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30,
 };
 
 /*-------------------------------------------------------------------*/
@@ -310,37 +328,27 @@ int ApuWriteWave1( int cycles, int event )
         {
 	case 0:
 	  ApuC1a    = ApuEventQueue[event].data;
-	  ApuC1Wave = pulse_waves[ ApuC1DutyCycle >> 6 ];
+	  ApuC1Wave = pulseWaves[ApuC1a >> 6];
 	  break;
 
 	case 1:
-	  ApuC1b    = ApuEventQueue[event].data; 
+	  ApuC1b    = ApuEventQueue[event].data;
+	  pulse1Sweep.reload = true;
 	  break;
 	  
 	case 2:
 	  ApuC1c = ApuEventQueue[event].data;
 	  ApuC1Freq = ( ( ( (WORD)ApuC1d & 0x07 ) << 8 ) + ApuC1c );
-	  ApuC1Atl = ApuAtl[ ( ApuC1d & 0xf8 ) >> 3 ];
-	  
-	  if ( ApuC1Freq ) 
-          {
-	    ApuC1Skip = ApuPulseMagic / (ApuC1Freq / 2);
-	  } else {
-	    ApuC1Skip = 0;
-	  }
+	  ApuC1Skip = pulseStep(ApuC1Freq);
 	  break;
 
 	case 3:
 	  ApuC1d = ApuEventQueue[event].data;
 	  ApuC1Freq = ( ( ( (WORD)ApuC1d & 0x07 ) << 8 ) + ApuC1c );
-	  ApuC1Atl = ApuAtl[ ( ApuC1d & 0xf8 ) >> 3 ];
-	  
-	  if ( ApuC1Freq ) 
-          {
-	    ApuC1Skip = ApuPulseMagic / (ApuC1Freq / 2);
-	  } else {
-	    ApuC1Skip = 0;
-	  }
+	  if (ApuCtrlNew & (1 << 0)) ApuC1Atl = ApuAtl[ApuC1d >> 3];
+	  ApuC1Skip = pulseStep(ApuC1Freq);
+	  ApuC1Index = 0;
+	  pulse1Envelope.restart = true;
 	  break;
 	}
       } 
@@ -361,82 +369,37 @@ int ApuWriteWave1( int cycles, int event )
 /* Rendering rectangular wave #1                                     */
 /*-------------------------------------------------------------------*/
 
-void ApuRenderingWave1( void )
+static void renderPulse(int (*writeRegisters)(int, int), BYTE* output,
+                        const BYTE*& wave, BYTE& control, BYTE& sweepControl,
+                        BYTE& length, DWORD& period, DWORD& step, DWORD& phase,
+                        ApuEnvelope& envelope, ApuSweep& sweep,
+                        ApuFrameClock& quarter, ApuFrameClock& half,
+                        unsigned channelMask, int negateBias)
 {
   int cycles = 0;
   int event = 0;
-
-  /* note: 41 CPU cycles occur between increments of i */
   ApuCtrlNew = ApuCtrl;
-  for ( unsigned int i = 0; i < ApuSamplesPerSync; i++ ) 
-  {
-    /* Write registers */
+  for (unsigned i = 0; i < ApuSamplesPerSync; ++i) {
     cycles += ApuCyclesPerSample;
-    event = ApuWriteWave1( cycles, event );
-
-    /* Envelope decay at a rate of ( Envelope Delay + 1 ) / 240 secs */
-    ApuC1EnvPhase -= 4;
-    while ( ApuC1EnvPhase < 0 )
-    {
-      ApuC1EnvPhase += ApuC1EnvDelay;
-
-      if ( ApuC1Hold )
-      {
-        ApuC1EnvVol = ( ApuC1EnvVol + 1 ) & 0x0f;
-      } 
-      else if ( ApuC1EnvVol < 0x0f )
-      {
-        ApuC1EnvVol++;
-      }
+    event = writeRegisters(cycles, event);
+    if (quarter.tick(240)) envelope.clock(control);
+    if (half.tick(120)) {
+      if (length && !(control & 0x20)) --length;
+      if (sweep.clock(period, sweepControl, negateBias)) step = pulseStep(period);
     }
 
-    /*
-     * TODO: using a table of max frequencies is not technically
-     * clean, but it is fast and (or should be) accurate
-     */
-    if ( ApuC1Freq < 8 || ( !ApuC1SweepIncDec && ApuC1Freq > ApuC1FreqLimit ) )
-    {
-      wave_buffers[0][i] = 0;
-      break;
-    }
-
-    /* Frequency sweeping at a rate of ( Sweep Delay + 1) / 120 secs */
-    if ( ApuC1SweepOn && ApuC1SweepShifts )     
-    {
-      ApuC1SweepPhase -= 2;           /* 120/60 */
-      while ( ApuC1SweepPhase < 0 )
-      {
-        ApuC1SweepPhase += ApuC1SweepDelay;
-
-        if ( ApuC1SweepIncDec ) /* ramp up */
-        {
-          /* Rectangular #1 */
-          ApuC1Freq += ~( ApuC1Freq >> ApuC1SweepShifts );
-        } else {
-          /* ramp down */
-          ApuC1Freq +=  ( ApuC1Freq >> ApuC1SweepShifts );
-        }
-      }
-      ApuC1Skip = ApuPulseMagic / (ApuC1Freq / 2);
-    }
-
-    /* Wave Rendering */
-    if ( ( ApuCtrlNew & 0x01 ) && ( ApuC1Atl || ApuC1Hold ) ) 
-    {
-      ApuC1Index += ApuC1Skip;
-      ApuC1Index &= 0x1fffffff;
-      
-      if ( ApuC1Env )
-      {
-        wave_buffers[0][i] = ApuC1Wave[ApuC1Index >> 24] * ( ApuC1Vol + ApuC1EnvVol );
-      } else {
-        wave_buffers[0][i] = ApuC1Wave[ApuC1Index >> 24] * ApuC1Vol;
-      }
-    } else {
-      wave_buffers[0][i] = 0;
-    }
+    phase = (phase + step) & 0x1fffffff;
+    const bool audible = (ApuCtrlNew & channelMask) && length && period >= 8 &&
+                         ApuSweep::target(period, sweepControl, negateBias) <= 0x7ff;
+    output[i] = audible ? wave[phase >> 26] * envelope.volume(control) : 0;
   }
-  if ( ApuC1Atl ) { ApuC1Atl--;  }
+}
+
+void ApuRenderingWave1()
+{
+  renderPulse(ApuWriteWave1, wave_buffers[0], ApuC1Wave, ApuC1a, ApuC1b,
+              ApuC1Atl, ApuC1Freq, ApuC1Skip, ApuC1Index, pulse1Envelope,
+              pulse1Sweep, pulse1Quarter, pulse1Half, 0x01, 1);
 }
 
 /*===================================================================*/
@@ -460,37 +423,27 @@ int ApuWriteWave2( int cycles, int event )
         {
 	case 0:
 	  ApuC2a    = ApuEventQueue[event].data;
-	  ApuC2Wave = pulse_waves[ ApuC2DutyCycle >> 6 ];
+	  ApuC2Wave = pulseWaves[ApuC2a >> 6];
 	  break;
 
 	case 1:
-	  ApuC2b    = ApuEventQueue[event].data; 
+	  ApuC2b    = ApuEventQueue[event].data;
+	  pulse2Sweep.reload = true;
 	  break;
 	  
 	case 2:
 	  ApuC2c = ApuEventQueue[event].data;
 	  ApuC2Freq = ( ( ( (WORD)ApuC2d & 0x07 ) << 8 ) + ApuC2c );
-	  ApuC2Atl = ApuAtl[ ( ApuC2d & 0xf8 ) >> 3 ];
-	  
-	  if ( ApuC2Freq ) 
-          {
-	    ApuC2Skip = ApuPulseMagic / (ApuC2Freq / 2);
-	  } else {
-	    ApuC2Skip = 0;
-	  }
+	  ApuC2Skip = pulseStep(ApuC2Freq);
 	  break;
 
 	case 3:
 	  ApuC2d = ApuEventQueue[event].data;
 	  ApuC2Freq = ( ( ( (WORD)ApuC2d & 0x07 ) << 8 ) + ApuC2c );
-	  ApuC2Atl = ApuAtl[ ( ApuC2d & 0xf8 ) >> 3 ];
-	  
-	  if ( ApuC2Freq ) 
-          {
-	    ApuC2Skip = ApuPulseMagic / (ApuC2Freq / 2);
-	  } else {
-	    ApuC2Skip = 0;
-	  }
+	  if (ApuCtrlNew & (1 << 1)) ApuC2Atl = ApuAtl[ApuC2d >> 3];
+	  ApuC2Skip = pulseStep(ApuC2Freq);
+	  ApuC2Index = 0;
+	  pulse2Envelope.restart = true;
 	  break;
 	}
       } 
@@ -511,82 +464,11 @@ int ApuWriteWave2( int cycles, int event )
 /* Rendering rectangular wave #2                                     */
 /*-------------------------------------------------------------------*/
 
-void ApuRenderingWave2( void )
+void ApuRenderingWave2()
 {
-  int cycles = 0;
-  int event = 0;
-
-  /* note: 41 CPU cycles occur between increments of i */
-  ApuCtrlNew = ApuCtrl;
-  for ( unsigned int i = 0; i < ApuSamplesPerSync; i++ ) 
-  {
-    /* Write registers */
-    cycles += ApuCyclesPerSample;
-    event = ApuWriteWave2( cycles, event );
-
-    /* Envelope decay at a rate of ( Envelope Delay + 1 ) / 240 secs */
-    ApuC2EnvPhase -= 4;
-    while ( ApuC2EnvPhase < 0 )
-    {
-      ApuC2EnvPhase += ApuC2EnvDelay;
-
-      if ( ApuC2Hold )
-      {
-        ApuC2EnvVol = ( ApuC2EnvVol + 1 ) & 0x0f;
-      } 
-      else if ( ApuC2EnvVol < 0x0f )
-      {
-        ApuC2EnvVol++;
-      }
-    }
-
-    /*
-     * TODO: using a table of max frequencies is not technically
-     * clean, but it is fast and (or should be) accurate
-     */
-    if ( ApuC2Freq < 8 || ( !ApuC2SweepIncDec && ApuC2Freq > ApuC2FreqLimit ) )
-    {
-      wave_buffers[1][i] = 0;
-      break;
-    }
-
-    /* Frequency sweeping at a rate of ( Sweep Delay + 1) / 120 secs */
-    if ( ApuC2SweepOn && ApuC2SweepShifts )     
-    {
-      ApuC2SweepPhase -= 2;           /* 120/60 */
-      while ( ApuC2SweepPhase < 0)
-      {
-        ApuC2SweepPhase += ApuC2SweepDelay;
-
-        if ( ApuC2SweepIncDec ) /* ramp up */
-        {
-          /* Rectangular #2 */
-          ApuC2Freq -= ~( ApuC2Freq >> ApuC2SweepShifts );
-        } else {
-          /* ramp down */
-          ApuC2Freq +=  ( ApuC2Freq >> ApuC2SweepShifts );
-        }
-      }
-      ApuC2Skip = ApuPulseMagic / (ApuC2Freq / 2);
-    }
-
-    /* Wave Rendering */
-    if ( ( ApuCtrlNew & 0x02 ) && ( ApuC2Atl || ApuC2Hold ) ) 
-    {
-      ApuC2Index += ApuC2Skip;
-      ApuC2Index &= 0x1fffffff;
-      
-      if ( ApuC2Env )
-      {
-        wave_buffers[1][i] = ApuC2Wave[ApuC2Index >> 24] * ( ApuC2Vol + ApuC2EnvVol );
-      } else {
-        wave_buffers[1][i] = ApuC2Wave[ApuC2Index >> 24] * ApuC2Vol;
-      }
-    } else {
-      wave_buffers[1][i] = 0;
-    }
-  }
-  if ( ApuC2Atl ) { ApuC2Atl--;  }
+  renderPulse(ApuWriteWave2, wave_buffers[1], ApuC2Wave, ApuC2a, ApuC2b,
+              ApuC2Atl, ApuC2Freq, ApuC2Skip, ApuC2Index, pulse2Envelope,
+              pulse2Sweep, pulse2Quarter, pulse2Half, 0x02, 0);
 }
 
 /*===================================================================*/
@@ -610,7 +492,6 @@ int ApuWriteWave3( int cycles, int event )
       {
       case 0:
 	ApuC3a = ApuEventQueue[event].data;
-	ApuC3Llc = ApuC3LinearLength;
 	break;
 
       case 1:
@@ -619,23 +500,14 @@ int ApuWriteWave3( int cycles, int event )
 
       case 2:
 	ApuC3c = ApuEventQueue[event].data;
-	if ( ApuC3Freq ) 
-        {
-	  ApuC3Skip = ApuTriangleMagic / ApuC3Freq;
-	} else {
-	  ApuC3Skip = 0;  
-	}
+	ApuC3Skip = ApuTriangleMagic / (trianglePeriod() + 1);
 	break;
 
       case 3:
 	ApuC3d = ApuEventQueue[event].data;
-	ApuC3Atl = ApuC3LengthCounter;
-	if ( ApuC3Freq ) 
-	{
-	  ApuC3Skip = ApuTriangleMagic / ApuC3Freq;
-	} else {
-	  ApuC3Skip = 0;
-	}
+	if (ApuCtrlNew & 0x04) ApuC3Atl = ApuAtl[ApuC3d >> 3];
+	ApuC3Skip = ApuTriangleMagic / (trianglePeriod() + 1);
+	triangleReload = true;
       }
     } else if ( ApuEventQueue[event].type == APUET_W_CTRL ) {
       ApuCtrlNew = ApuEventQueue[event].data;
@@ -667,40 +539,17 @@ void ApuRenderingWave3( void )
     cycles += ApuCyclesPerSample;
     event = ApuWriteWave3( cycles, event );
 
-    /* Cutting Min Frequency */
-    if ( ApuC3Freq < 8 )
-    {
-      wave_buffers[2][i] = 0;
-      break;
+    if (triangleQuarter.tick(240)) {
+      if (triangleReload) ApuC3Llc = ApuC3a & 0x7f;
+      else if (ApuC3Llc) --ApuC3Llc;
+      if (!(ApuC3a & 0x80)) triangleReload = false;
     }
+    if (triangleHalf.tick(120) && ApuC3Atl && !(ApuC3a & 0x80)) --ApuC3Atl;
 
-    /* Counter Control */
-    if ( ApuC3CounterStarted )
-    {
-      if ( ApuC3Atl > 0 && !ApuC3Holdnote ) 
-      {
-	ApuC3Atl--;
-      }
-      if ( ApuC3Llc > 0 )
-      {
-	ApuC3Llc--;
-      }
-    } else if ( !ApuC3Holdnote && ApuC3WriteLatency > 0 ) {
-      if ( --ApuC3WriteLatency == 0 )
-      {
-	ApuC3CounterStarted = 0x01;
-      }
-    }
-
-    /* Wave Rendering */
-    if ( ( ApuCtrlNew & 0x04 ) && ( ( ApuC3Atl > 0 || ApuC3Holdnote ) && ApuC3Llc > 0 ) ) 
-    {
-      ApuC3Index += ApuC3Skip;
-      ApuC3Index &= 0x1fffffff;
-      wave_buffers[2][i] = triangle_50[ ApuC3Index >> 24 ];
-    } else {
-      wave_buffers[2][i] = 0;
-    }
+    // The DAC holds the last triangle level when its sequencer stops.
+    if (ApuC3Atl && ApuC3Llc && trianglePeriod() >= 2)
+      ApuC3Index = (ApuC3Index + ApuC3Skip) & 0x1fffffff;
+    wave_buffers[2][i] = triangle_50[ApuC3Index >> 24];
   }
 }
 
@@ -732,32 +581,12 @@ int ApuWriteWave4( int cycles, int event )
 
       case 2:
 	ApuC4c = ApuEventQueue[event].data;
-
-	if ( ApuC4Small ) {
-	  ApuC4Sr = 0x001f;
-	} else {
-	  ApuC4Sr = 0x01ff;
-	}
-
-	/* Frequency */ 
-	if ( ApuC4Freq ) {
-	  ApuC4Skip = ApuNoiseMagic / ApuC4Freq;
-	} else {
-	  ApuC4Skip = 0;
-	}
-	ApuC4Atl = ApuC4LengthCounter;
 	break;
 
       case 3:
 	ApuC4d = ApuEventQueue[event].data;
-
-	/* Frequency */ 
-	if ( ApuC4Freq ) {
-	  ApuC4Skip = ApuNoiseMagic / ApuC4Freq;
-	} else {
-	  ApuC4Skip = 0;
-	}
-	ApuC4Atl = ApuC4LengthCounter;
+	if (ApuCtrlNew & 0x08) ApuC4Atl = ApuAtl[ApuC4d >> 3];
+	noiseEnvelope.restart = true;
       }
     } else if (ApuEventQueue[event].type == APUET_W_CTRL) {
       ApuCtrlNew = ApuEventQueue[event].data;
@@ -787,56 +616,18 @@ void ApuRenderingWave4(void)
     cycles += ApuCyclesPerSample;
     event = ApuWriteWave4( cycles, event );
 
-    /* Envelope decay at a rate of ( Envelope Delay + 1 ) / 240 secs */
-    ApuC4EnvPhase -= 4;
-    while ( ApuC4EnvPhase < 0 )
-    {
-      ApuC4EnvPhase += ApuC4EnvDelay;
+    if (noiseQuarter.tick(240)) noiseEnvelope.clock(ApuC4a);
+    if (noiseHalf.tick(120) && ApuC4Atl && !(ApuC4a & 0x20)) --ApuC4Atl;
 
-      if ( ApuC4Hold )
-      {
-        ApuC4EnvVol = ( ApuC4EnvVol + 1 ) & 0x0f;
-      } 
-      else if ( ApuC4EnvVol < 0x0f )
-      {
-        ApuC4EnvVol++;
-      }
+    noiseTimer -= static_cast<int>(ApuCyclesPerSample);
+    const unsigned tap = (ApuC4c & 0x80) ? 6 : 1;
+    while (noiseTimer <= 0) {
+      noiseTimer += static_cast<int>(ApuNoiseFreq[ApuC4c & 0x0f]);
+      const DWORD feedback = (ApuC4Sr ^ (ApuC4Sr >> tap)) & 1;
+      ApuC4Sr = (ApuC4Sr >> 1) | (feedback << 14);
     }
-
-    /* Wave Rendering */
-    if ( ApuCtrlNew & 0x08 ) 
-    {
-      ApuC4Index += ApuC4Skip;
-      if ( ApuC4Index > 0x1fffffff ) 
-      {
-	if ( ApuC4Small )            /* FIXME: may be wrong */
-	{ 
-	  ApuC4Sr |= ((!(ApuC4Sr & 1)) ^ (!(ApuC4Sr & 4))) << 5;
-        } else {
-	  ApuC4Sr |= ((!(ApuC4Sr & 1)) ^ (!(ApuC4Sr & 16))) << 9;
-	}
-	ApuC4Sr >>= 1;
-      }
-      ApuC4Index &= 0x1fffffff;
-
-      if ( ApuC4Atl && ( ApuC4Sr & 1 ) ) 
-      {
-        if ( !ApuC4Env )
-        {
-	  wave_buffers[3][i] = ApuC4Vol;
-        } else {
-          wave_buffers[3][i] = ApuC4EnvVol ^ 0x0f;
-        }
-      } else {
-	wave_buffers[3][i] = 0;
-      }
-    } else {
-      wave_buffers[3][i] = 0;
-    }
-  }
-  if ( ApuC4Atl && !ApuC4Hold ) 
-  {
-	   ApuC4Atl--;
+    wave_buffers[3][i] = (ApuCtrlNew & 0x08) && ApuC4Atl && !(ApuC4Sr & 1)
+                           ? noiseEnvelope.volume(ApuC4a) : 0;
   }
 }
 
@@ -857,15 +648,13 @@ int ApuWriteWave5( int cycles, int event )
   {
     if ( ( ApuEventQueue[event].type & APUET_MASK ) == APUET_C5 ) 
     {
-      ApuC5Reg[ ApuEventQueue[event].type & 3 ] = ApuEventQueue[event].data;
-
       switch (ApuEventQueue[event].type & 3) {
       case 0:
-	ApuC5Freq    = ApuDpcmCycles[ ( ApuEventQueue[event].data & 0x0F ) ] << 16;
+	ApuC5Freq    = ApuDpcmCycles[ApuEventQueue[event].data & 0x0f];
 	ApuC5Looping = ApuEventQueue[event].data & 0x40;
 	break;
       case 1:
-	ApuC5DpcmValue = ( ApuEventQueue[event].data & 0x7F ) >> 1;
+	ApuC5DpcmValue = ApuEventQueue[event].data & 0x7f;
 	break;
       case 2:
 	ApuC5CacheAddr = 0xC000 + (WORD)( ApuEventQueue[event].data << 6 );
@@ -878,14 +667,10 @@ int ApuWriteWave5( int cycles, int event )
       ApuCtrlNew = ApuEventQueue[event].data;
 
       if( !(ApuEventQueue[event].data&(1<<4)) ) {
-	ApuC5Enable    = 0;
 	ApuC5DmaLength = 0;
-      } else {
-	ApuC5Enable = 0xFF;
-	if( !ApuC5DmaLength ) {
-	  ApuC5Address   = ApuC5CacheAddr;
-	  ApuC5DmaLength = ApuC5CacheDmaLength;
-	}
+      } else if (!ApuC5DmaLength) {
+	ApuC5Address   = ApuC5CacheAddr;
+	ApuC5DmaLength = ApuC5CacheDmaLength;
       }
     }
     event++;
@@ -909,44 +694,27 @@ void ApuRenderingWave5(void)
     cycles += ApuCyclesPerSample;
     event = ApuWriteWave5( cycles, event );
 
-    if( ApuC5DmaLength ) {
-      ApuC5Phaseacc -= ApuCycleRate;
-
-      while( ApuC5Phaseacc < 0 ) {
-	ApuC5Phaseacc += ApuC5Freq;
-	if( !( ApuC5DmaLength & 7 ) ) {
-	  ApuC5CurByte = K6502_Read( ApuC5Address );
-	  if( 0xFFFF == ApuC5Address )
-	    ApuC5Address = 0x8000;
-	  else
-	    ApuC5Address++;
-	}
-	if( !(--ApuC5DmaLength) ) {
-	  if( ApuC5Looping ) {
-	    ApuC5Address = ApuC5CacheAddr;
-	    ApuC5DmaLength = ApuC5CacheDmaLength;
-	  } else {
-	    ApuC5Enable = 0;
-	    break;
-	  }
-	}
-
-	// positive delta
-	if( ApuC5CurByte & ( 1 << ((ApuC5DmaLength&7)^7)) ) {
-	  if( ApuC5DpcmValue < 0x3F )
-	    ApuC5DpcmValue += 1;
-	} else {
-	  // negative delta
-	  if( ApuC5DpcmValue > 1 )
-	    ApuC5DpcmValue -= 1;
-	}
+    if (ApuC5DmaLength) ApuC5Phaseacc -= static_cast<int>(ApuCyclesPerSample);
+    while (ApuC5DmaLength && ApuC5Phaseacc <= 0) {
+      ApuC5Phaseacc += ApuC5Freq;
+      if (!(ApuC5DmaLength & 7)) {
+        ApuC5CurByte = K6502_Read(ApuC5Address);
+        ApuC5Address = ApuC5Address == 0xffff ? 0x8000 : ApuC5Address + 1;
+      }
+      if (ApuC5CurByte & 1) {
+        if (ApuC5DpcmValue <= 125) ApuC5DpcmValue += 2;
+      } else if (ApuC5DpcmValue >= 2) {
+        ApuC5DpcmValue -= 2;
+      }
+      ApuC5CurByte >>= 1;
+      if (!--ApuC5DmaLength && ApuC5Looping) {
+        ApuC5Address = ApuC5CacheAddr;
+        ApuC5DmaLength = ApuC5CacheDmaLength;
       }
     }
 
-    /* Wave Rendering */
-    if ( ApuCtrlNew & 0x10 ) {
-      wave_buffers[4][i] = ( ApuC5Reg[1]&0x01 ) + ( ApuC5DpcmValue << 1 );
-    }
+    // The sample reader stops at the end of a sample, but its DAC holds level.
+    wave_buffers[4][i] = ApuC5DpcmValue;
   }
 }
 
@@ -971,7 +739,7 @@ void InfoNES_pAPUVsync(void)
 		      wave_buffers[0], wave_buffers[1], wave_buffers[2], 
 		      wave_buffers[3], wave_buffers[4]);
 
-  entertime = g_wPassedClocks;
+  frameStartCycle = K6502_GetCycles();
   cur_event = 0;
 }
 
@@ -990,11 +758,9 @@ void InfoNES_pAPUInit(void)
 
   ApuPulseMagic      = ApuQual[ ApuQuality ].pulse_magic;
   ApuTriangleMagic   = ApuQual[ ApuQuality ].triangle_magic;
-  ApuNoiseMagic      = ApuQual[ ApuQuality ].noise_magic;
   ApuSamplesPerSync  = ApuQual[ ApuQuality ].samples_per_sync;
   ApuCyclesPerSample = ApuQual[ ApuQuality ].cycles_per_sample;
   ApuSampleRate      = ApuQual[ ApuQuality ].sample_rate;
-  ApuCycleRate       = ApuQual[ ApuQuality ].cycle_rate;
 	
   InfoNES_SoundOpen( ApuSamplesPerSync, ApuSampleRate );
 
@@ -1002,38 +768,42 @@ void InfoNES_pAPUInit(void)
   /* Initialize Rectangular, Noise Wave's Regs                         */
   /*-------------------------------------------------------------------*/
   ApuCtrl = ApuCtrlNew = 0;
-  ApuC1Wave = pulse_50;
-  ApuC2Wave = pulse_50;
+  ApuC1Wave = pulseWaves[0];
+  ApuC2Wave = pulseWaves[0];
 
   ApuC1a = ApuC1b = ApuC1c = ApuC1d = 0;
   ApuC2a = ApuC2b = ApuC2c = ApuC2d = 0;
   ApuC4a = ApuC4b = ApuC4c = ApuC4d = 0;
 
-  ApuC1Skip = ApuC2Skip = ApuC4Skip = 0;
-  ApuC1Index = ApuC2Index = ApuC4Index = 0;
-  ApuC1EnvPhase = ApuC2EnvPhase = ApuC4EnvPhase = 0;
-  ApuC1EnvVol = ApuC2EnvVol = ApuC4EnvVol = 0;
+  ApuC1Skip = ApuC2Skip = 0;
+  ApuC1Index = ApuC2Index = 0;
   ApuC1Atl = ApuC2Atl = ApuC4Atl = 0;
-  ApuC1SweepPhase = ApuC2SweepPhase = 0;
-  ApuC1Freq = ApuC2Freq = ApuC4Freq = 0;
-  ApuC4Sr = ApuC4Fdc = 0;
+  ApuC1Freq = ApuC2Freq = 0;
+  ApuC4Sr = 1;
+  noiseTimer = 0;
+  pulse1Envelope = pulse2Envelope = noiseEnvelope = {};
+  pulse1Sweep = pulse2Sweep = {};
+  pulse1Quarter = pulse2Quarter = noiseQuarter = {};
+  pulse1Half = pulse2Half = noiseHalf = {};
 
   /*-------------------------------------------------------------------*/
   /*   Initialize Triangle Wave's Regs                                 */
   /*-------------------------------------------------------------------*/
   ApuC3a = ApuC3b = ApuC3c = ApuC3d = 0;
+  ApuC3Skip = ApuC3Index = 0;
   ApuC3Atl = ApuC3Llc = 0;
-  ApuC3WriteLatency = 3;                           /* Magic Number */
-  ApuC3CounterStarted = 0x00;
+  triangleReload = false;
+  triangleQuarter = triangleHalf = {};
 
   /*-------------------------------------------------------------------*/
   /*   Initialize DPCM's Regs                                          */
   /*-------------------------------------------------------------------*/
-  ApuC5Reg[0] = ApuC5Reg[1] = ApuC5Reg[2] = ApuC5Reg[3] = 0;
-  ApuC5Enable = ApuC5Looping = ApuC5CurByte = ApuC5DpcmValue = 0;
-  ApuC5Freq = ApuC5Phaseacc;
-  ApuC5Address = ApuC5CacheAddr = 0;
-  ApuC5DmaLength = ApuC5CacheDmaLength = 0;
+  ApuC5Looping = ApuC5CurByte = ApuC5DpcmValue = 0;
+  ApuC5Freq = ApuDpcmCycles[0];
+  ApuC5Phaseacc = 0;
+  ApuC5Address = ApuC5CacheAddr = 0xc000;
+  ApuC5DmaLength = 0;
+  ApuC5CacheDmaLength = 8;
 
   /*-------------------------------------------------------------------*/
   /*   Initialize Wave Buffers                                         */
@@ -1044,7 +814,7 @@ void InfoNES_pAPUInit(void)
   InfoNES_MemorySet( (void *)wave_buffers[3], 0, 735 );  
   InfoNES_MemorySet( (void *)wave_buffers[4], 0, 735 );  
 
-  entertime = g_wPassedClocks;
+  frameStartCycle = 0;
   cur_event = 0;
 }
 

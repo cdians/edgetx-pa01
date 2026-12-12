@@ -34,8 +34,10 @@ static constexpr int NES_STICK_DEADZONE = 400;
 static constexpr uint8_t PA01_SWITCH_SE = 4;
 static constexpr uint8_t PA01_SWITCH_SF = 5;
 static constexpr uint32_t NES_FRAMES_PER_SECOND = 60;
-static constexpr uint32_t MAX_CATCH_UP_MS = 50;
+static constexpr uint32_t MAX_FRAME_BACKLOG_MS = 150;
+static constexpr uint32_t MAX_FRAMES_PER_TICK = 3;
 static constexpr uint32_t GAME_REFRESH_PERIOD_MS = 25;
+static constexpr uint32_t SAVE_RAM_INTERVAL_MS = 2000;
 
 static uint16_t s_fcFrame[NES_DISP_WIDTH * NES_DISP_HEIGHT];
 
@@ -53,41 +55,53 @@ constexpr const char* inputNames[] = {
 constexpr const char* actionNames[] = {
     "A", "B", "SELECT", "START", "UP", "DOWN", "LEFT", "RIGHT"};
 using FcMapping = std::array<uint8_t, DIM(actionNames)>;
-constexpr FcMapping defaultMapping{
-    SwitchSE, SwitchSF, PageDown, Model, StickUp, StickDown, StickLeft, StickRight};
+struct FcSettings {
+  FcMapping mapping;
+  bool soundEnabled;
+};
+constexpr FcSettings defaultSettings{
+    {SwitchSE, SwitchSF, PageDown, Model, StickUp, StickDown, StickLeft, StickRight}, true};
 constexpr char fcMappingFile[] = "/RADIO/fc-controls.cfg";
 constexpr char fcMappingMagic[] = {'F', 'C', 'P', '1'};
-FcMapping fcMapping = defaultMapping;
+FcSettings fcSettings = defaultSettings;
 
-FcMapping loadFcMapping()
+FcSettings loadFcSettings()
 {
   FIL file;
-  if (f_open(&file, fcMappingFile, FA_READ) != FR_OK) return defaultMapping;
+  if (f_open(&file, fcMappingFile, FA_READ) != FR_OK) return defaultSettings;
 
   char magic[sizeof(fcMappingMagic)];
-  FcMapping mapping;
+  FcSettings settings = defaultSettings;
+  const auto mappingEnd = sizeof(magic) + settings.mapping.size();
+  const auto size = f_size(&file);
   UINT bytes;
-  const bool valid = f_size(&file) == sizeof(magic) + mapping.size() &&
-                     f_read(&file, magic, sizeof(magic), &bytes) == FR_OK &&
-                     bytes == sizeof(magic) && memcmp(magic, fcMappingMagic, bytes) == 0 &&
-                     f_read(&file, mapping.data(), mapping.size(), &bytes) == FR_OK &&
-                     bytes == mapping.size();
-  f_close(&file);
-  if (!valid) return defaultMapping;
-  for (const auto input : mapping) {
-    if (input >= InputCount) return defaultMapping;
+  bool valid = (size == mappingEnd || size == mappingEnd + 1) &&
+               f_read(&file, magic, sizeof(magic), &bytes) == FR_OK &&
+               bytes == sizeof(magic) && memcmp(magic, fcMappingMagic, bytes) == 0 &&
+               f_read(&file, settings.mapping.data(), settings.mapping.size(), &bytes) == FR_OK &&
+               bytes == settings.mapping.size();
+  if (valid && size == mappingEnd + 1) {
+    uint8_t sound;
+    valid = f_read(&file, &sound, 1, &bytes) == FR_OK && bytes == 1 && sound <= 1;
+    if (valid) settings.soundEnabled = sound != 0;
   }
-  return mapping;
+  f_close(&file);
+  if (!valid) return defaultSettings;
+  for (const auto input : settings.mapping) {
+    if (input >= InputCount) return defaultSettings;
+  }
+  return settings;
 }
 
-bool saveFcMapping(const FcMapping& mapping)
+bool saveFcSettings(const FcSettings& settings)
 {
   FIL file;
   if (f_open(&file, fcMappingFile, FA_WRITE | FA_OPEN_ALWAYS) != FR_OK) return false;
 
-  uint8_t record[sizeof(fcMappingMagic) + defaultMapping.size()];
+  uint8_t record[sizeof(fcMappingMagic) + defaultSettings.mapping.size() + 1];
   memcpy(record, fcMappingMagic, sizeof(fcMappingMagic));
-  memcpy(record + sizeof(fcMappingMagic), mapping.data(), mapping.size());
+  memcpy(record + sizeof(fcMappingMagic), settings.mapping.data(), settings.mapping.size());
+  record[sizeof(record) - 1] = settings.soundEnabled;
   UINT bytes;
   const bool written = f_write(&file, record, sizeof(record), &bytes) == FR_OK &&
                        bytes == sizeof(record) &&
@@ -100,23 +114,29 @@ class FcControlsPage : public SubPage
  public:
   FcControlsPage() : SubPage(ICON_RADIO_TOOLS, "FC Simulator", "Controls")
   {
-    for (size_t i = 0; i < draft.size(); ++i) {
+    setupLine("Sound", [this](SetupLine* line, coord_t x, coord_t y) {
+      static const char* const values[] = {"Off", "On"};
+      new Choice(line, {x, y, line->width() - x - PAD_SMALL, 0}, values, 0, 1,
+                 [this]() { return draft.soundEnabled; },
+                 [this](int value) { draft.soundEnabled = value != 0; }, "Sound");
+    });
+    for (size_t i = 0; i < draft.mapping.size(); ++i) {
       setupLine(actionNames[i], [this, i](SetupLine* line, coord_t x, coord_t y) {
         new Choice(line, {x, y, line->width() - x - PAD_SMALL, 0}, inputNames,
-                   0, InputCount - 1, [this, i]() { return draft[i]; },
-                   [this, i](int value) { draft[i] = value; }, actionNames[i]);
+                   0, InputCount - 1, [this, i]() { return draft.mapping[i]; },
+                   [this, i](int value) { draft.mapping[i] = value; }, actionNames[i]);
       });
     }
 
     const coord_t buttonY = y + PAD_SMALL;
     const coord_t buttonWidth = (body->width() - 5 * PAD_SMALL) / 2;
     new TextButton(body, {PAD_SMALL, buttonY, buttonWidth, 0}, "Defaults", [this]() {
-      draft = defaultMapping;
+      draft = defaultSettings;
       return 0;
     });
     new TextButton(body, {buttonWidth + 2 * PAD_SMALL, buttonY, buttonWidth, 0}, "Save", [this]() {
-      if (saveFcMapping(draft)) {
-        fcMapping = draft;
+      if (saveFcSettings(draft)) {
+        fcSettings = draft;
         closeWindow();
       } else {
         new MessageDialog("FC Simulator", "Unable to save controls to SD");
@@ -126,7 +146,7 @@ class FcControlsPage : public SubPage
   }
 
  private:
-  FcMapping draft = fcMapping;
+  FcSettings draft = fcSettings;
 };
 
 }  // namespace
@@ -135,9 +155,12 @@ RadioFcSim::RadioFcSim() : Page(ICON_RADIO_TOOLS)
 {
   header->setTitle(STR_MENUTOOLS);
   header->setTitle2("FC Simulator");
-  fcMapping = loadFcMapping();
+  fcSettings = loadFcSettings();
   buildBody(body);
-  onClosing([this]() { stopGame(); });
+  onClosing([this]() {
+    if (running) nesSaveRam();
+    stopGame();
+  });
 }
 
 void RadioFcSim::buildBody(Window* window)
@@ -181,10 +204,13 @@ void RadioFcSim::startGame()
 
   // nesDiag("START load rom");
 
-  if (nesLoadRom(romPath.c_str()) < 0) {
+  nesSetSoundEnabled(fcSettings.soundEnabled);
+  const int loadResult = nesLoadRom(romPath.c_str());
+  if (loadResult < 0) {
     // nesDiag("LOAD FAILED");
     running = false;
-    new MessageDialog("FC Simulator", "Unable to load ROM");
+    new MessageDialog("FC Simulator", loadResult == NES_SAVE_LOAD_FAILED ?
+                      "Unable to read cartridge save" : "Unable to load ROM");
     return;
   }
   // nesDiag("LOAD ok");
@@ -241,7 +267,7 @@ void RadioFcSim::startGame()
   }
   setMenusTaskFast(true);
   // nesDiag("timer created");
-  lastEmuTick = fpsTick = lv_tick_get();
+  lastEmuTick = fpsTick = lastSaveTick = lv_tick_get();
   frameTime = 0;
 }
 
@@ -276,12 +302,14 @@ void RadioFcSim::emuTimerCb(lv_timer_t* timer)
 
   // Keep emulated time independent of the slower SPI panel refresh.
   uint32_t now = lv_tick_get();
-  uint32_t elapsed = now - self->lastEmuTick;
+  const uint32_t elapsed = min(now - self->lastEmuTick, MAX_FRAME_BACKLOG_MS);
   self->lastEmuTick = now;
-  if (elapsed > MAX_CATCH_UP_MS) elapsed = MAX_CATCH_UP_MS;
-  self->frameTime += elapsed * NES_FRAMES_PER_SECOND;
-  uint32_t frames = self->frameTime / 1000;
-  self->frameTime %= 1000;
+  // Pay back time lost to a slow display refresh or SD operation over several
+  // callbacks. A bounded batch still leaves time for keys and screen updates.
+  self->frameTime = min(self->frameTime + elapsed * NES_FRAMES_PER_SECOND,
+                        MAX_FRAME_BACKLOG_MS * NES_FRAMES_PER_SECOND);
+  uint32_t frames = min(self->frameTime / 1000, MAX_FRAMES_PER_TICK);
+  self->frameTime -= frames * 1000;
   if (!frames) return;
 
   self->emulatedFrames += frames;
@@ -292,6 +320,11 @@ void RadioFcSim::emuTimerCb(lv_timer_t* timer)
 
   // The true-colour canvas decoder retains a pointer to the live frame pixels.
   lv_obj_invalidate(self->canvas);
+
+  if (now - self->lastSaveTick >= SAVE_RAM_INTERVAL_MS) {
+    self->lastSaveTick = now;
+    nesSaveRam();
+  }
 
   const uint32_t fpsElapsed = now - self->fpsTick;
   if (fpsElapsed >= 1000) {
@@ -330,8 +363,8 @@ void RadioFcSim::updatePad()
       x < -NES_STICK_DEADZONE, x > NES_STICK_DEADZONE};
 
   uint32_t pad = 0;
-  for (size_t i = 0; i < fcMapping.size(); ++i) {
-    if (active[fcMapping[i]]) pad |= 1u << i;
+  for (size_t i = 0; i < fcSettings.mapping.size(); ++i) {
+    if (active[fcSettings.mapping[i]]) pad |= 1u << i;
   }
   nesPadState = pad;
 }
@@ -340,6 +373,10 @@ void RadioFcSim::checkEvents()
 {
   if (returnPending) {
     returnPending = false;
+    if (!nesSaveRam()) {
+      new MessageDialog("FC Simulator", "Unable to save game to SD");
+      return;
+    }
     stopGame();
     body->clear();
     header->show();

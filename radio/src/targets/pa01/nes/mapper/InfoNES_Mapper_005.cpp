@@ -5,7 +5,7 @@
 /*===================================================================*/
 
 /* 64KB WRAM -> SDRAM: RAM_D1 is already near capacity */
-BYTE Map5_Wram[ 0x2000 * 8 ] __attribute__((section(".sdram"), aligned(4)));
+BYTE Map5_Wram[ MAP5_WRAM_SIZE ] __attribute__((section(".sdram"), aligned(4)));
 BYTE Map5_Ex_Ram[ 0x400 ]; 
 BYTE Map5_Ex_Vram[ 0x400 ];
 BYTE Map5_Ex_Nam[ 0x400 ];

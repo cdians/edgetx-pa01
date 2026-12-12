@@ -30,6 +30,13 @@ extern uint32_t nesPadState;
 
 /* Load a ROM from SD card. Returns 0 on success. */
 int nesLoadRom(const char* path);
+enum { NES_SAVE_LOAD_FAILED = -2 };
+bool nesSaveRam();
+
+void nesSetSoundEnabled(bool enabled);
+void nesBeginSpeakerSamples();
+void nesQueueSpeakerSamples(const int16_t* samples, unsigned count);
+void nesClearSpeakerSamples();
 
 /* Diagnostic log to /FCLOG.TXT (SD root). One-shot, syncs each write. */
 void nesDiag(const char* msg);

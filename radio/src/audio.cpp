@@ -31,6 +31,10 @@
 #include "model_audio.h"
 #include "hal/audio_driver.h"
 
+#if defined(PCBPA01)
+#include "targets/pa01/nes/nes_system.h"
+#endif
+
 extern mutex_handle_t audioMutex;
 
 // Only first quadrant values - other quadrants calulated taking advantage of symmetry in sine wave.
@@ -436,9 +440,148 @@ inline void mixSample(audio_data_t * result, int16_t sample, unsigned int fade)
 #if AUDIO_SAMPLE_FMT == AUDIO_SAMPLE_FMT_S16
   *result = (audio_data_t)_sat_s16(tmp);
 #elif AUDIO_SAMPLE_FMT == AUDIO_SAMPLE_FMT_U16
-  *result = (audio_data_t)_sat_u16((uint32_t)tmp);
+  *result = (audio_data_t)_sat_u16(max(int32_t(0), tmp));
 #endif
 }
+
+#if defined(PCBPA01)
+// The emulator produces samples in the menus task. Only the audio task fills
+// DAC buffers, so game sound shares the existing mixer and speaker volume.
+static constexpr unsigned NES_PCM_CAPACITY = 4096;
+// Reserve about 60 ms for batched frames and short menus-task delays.
+static constexpr unsigned NES_PCM_PREFILL = 6 * AUDIO_BUFFER_SIZE;
+static constexpr unsigned NES_PCM_RESUME = 2 * AUDIO_BUFFER_SIZE;
+static constexpr unsigned NES_PCM_RAMP = 96;
+static constexpr unsigned NES_PCM_LOW = 3 * AUDIO_BUFFER_SIZE;
+static constexpr unsigned NES_PCM_OVERLAP = 48;
+// A short block needs at least (output - input) samples available to repeat
+// before the overlap, in addition to the samples already in the queue.
+static constexpr unsigned NES_PCM_MIN_SPLICE_INPUT = (AUDIO_BUFFER_SIZE + NES_PCM_OVERLAP + 1) / 2;
+static constexpr unsigned NES_PCM_MIN_REPEAT = 40;
+static_assert(NES_PCM_PREFILL < NES_PCM_CAPACITY);
+static_assert(NES_PCM_RAMP <= AUDIO_BUFFER_SIZE);
+static_assert(NES_PCM_MIN_SPLICE_INPUT >= NES_PCM_OVERLAP + NES_PCM_MIN_REPEAT);
+static int16_t nesPcm[NES_PCM_CAPACITY];
+static unsigned nesPcmRead = 0;
+static unsigned nesPcmWrite = 0;
+static bool nesPcmActive = false;
+static bool nesPcmPlaying = false;
+static bool nesPcmOverrun = false;
+static unsigned nesPcmStartLevel = NES_PCM_PREFILL;
+static unsigned nesPcmRampLeft = 0;
+static int nesPcmRampFrom = 0;
+static int nesPcmLast = 0;
+
+void nesBeginSpeakerSamples()
+{
+  _audio_lock();
+  nesPcmActive = true;
+  nesPcmStartLevel = NES_PCM_PREFILL;
+  _audio_unlock();
+}
+
+void nesQueueSpeakerSamples(const int16_t* samples, unsigned count)
+{
+  _audio_lock();
+  for (unsigned i = 0; i < count; ++i) {
+    const unsigned next = (nesPcmWrite + 1) % NES_PCM_CAPACITY;
+    if (next == nesPcmRead) {
+      nesPcmRead = (nesPcmRead + 1) % NES_PCM_CAPACITY;
+      nesPcmOverrun = true;
+    }
+    nesPcm[nesPcmWrite] = samples[i];
+    nesPcmWrite = next;
+  }
+  _audio_unlock();
+}
+
+void nesClearSpeakerSamples()
+{
+  _audio_lock();
+  nesPcmRead = nesPcmWrite;
+  nesPcmActive = false;
+  _audio_unlock();
+}
+
+static int nesPcmAt(unsigned offset)
+{
+  return nesPcm[(nesPcmRead + offset) % NES_PCM_CAPACITY];
+}
+
+static unsigned nesPcmRepeat(unsigned window, unsigned splice)
+{
+  // Compare short windows around a splice. Replaying the closest matching
+  // waveform at its original sample rate avoids bending sustained notes.
+  const unsigned needed = AUDIO_BUFFER_SIZE - window;
+  const unsigned first = max(NES_PCM_MIN_REPEAT, needed);
+  unsigned bestDelay = first;
+  int bestError = INT32_MAX;
+  for (unsigned delay = first; delay <= splice; ++delay) {
+    int error = 0;
+    for (unsigned i = splice; i < window; i += 2) {
+      error += abs(nesPcmAt(i) - nesPcmAt(i - delay));
+      if (error >= bestError) break;
+    }
+    if (error < bestError) {
+      bestError = error;
+      bestDelay = delay;
+    }
+  }
+  return bestDelay;
+}
+
+static int mixNesSamples(AudioBuffer* buffer, unsigned fade)
+{
+  _audio_lock();
+  const unsigned available = (nesPcmWrite + NES_PCM_CAPACITY - nesPcmRead) % NES_PCM_CAPACITY;
+  const unsigned required = nesPcmPlaying ? NES_PCM_MIN_SPLICE_INPUT : nesPcmStartLevel;
+  if (!nesPcmActive || available < required) {
+    const bool keepDacRunning = nesPcmActive || nesPcmPlaying;
+    if (nesPcmPlaying) {
+      // A delayed frame or SD operation must not jump straight to DAC midpoint.
+      for (unsigned i = 0; i < NES_PCM_RAMP; ++i) {
+        const int gain = NES_PCM_RAMP - i - 1;
+        mixSample(&buffer->data[i], nesPcmLast * gain / int(NES_PCM_RAMP), fade);
+      }
+      nesPcmLast = 0;
+      nesPcmPlaying = false;
+    }
+    _audio_unlock();
+    return keepDacRunning ? AUDIO_BUFFER_SIZE : 0;
+  }
+
+  if (!nesPcmPlaying || nesPcmOverrun) {
+    nesPcmRampFrom = nesPcmLast;
+    nesPcmRampLeft = NES_PCM_RAMP;
+    nesPcmOverrun = false;
+  }
+  nesPcmPlaying = true;
+  nesPcmStartLevel = NES_PCM_RESUME;
+
+  const unsigned window = min<unsigned>(available, AUDIO_BUFFER_SIZE);
+  const unsigned splice = window - NES_PCM_OVERLAP;
+  const unsigned repeat = available < NES_PCM_LOW ? nesPcmRepeat(window, splice) : 0;
+
+  // The NES producer already supplies mono PCM at AUDIO_SAMPLE_RATE, just
+  // like a native-rate WAV. Stretch only when the input queue is running low.
+  for (unsigned i = 0; i < AUDIO_BUFFER_SIZE; ++i) {
+    int sample = nesPcmAt(i < splice ? i : i - repeat);
+    if (repeat && i >= splice && i < window) {
+      const int originalWeight = window - i - 1;
+      sample += (nesPcmAt(i) - sample) * originalWeight / int(NES_PCM_OVERLAP);
+    }
+    if (nesPcmRampLeft) {
+      const int previousWeight = --nesPcmRampLeft;
+      sample += (nesPcmRampFrom - sample) * previousWeight / int(NES_PCM_RAMP);
+    }
+    nesPcmLast = sample;
+    mixSample(&buffer->data[i], sample, fade);
+  }
+  nesPcmRead = (nesPcmRead + AUDIO_BUFFER_SIZE - repeat) % NES_PCM_CAPACITY;
+  _audio_unlock();
+  return AUDIO_BUFFER_SIZE;
+}
+#endif
 
 #define RIFF_CHUNK_SIZE 12
 uint8_t wavBuffer[AUDIO_BUFFER_SIZE * 2] __DMA;
@@ -643,9 +786,14 @@ int ToneContext::mixBuffer(AudioBuffer * buffer, int volume, unsigned int fade)
 
 void AudioQueue::wakeup()
 {
-  DEBUG_TIMER_START(debugTimerAudioConsume);
-  audioConsumeCurrentBuffer();
-  DEBUG_TIMER_STOP(debugTimerAudioConsume);
+  const auto consume = []() {
+    DEBUG_TIMER_START(debugTimerAudioConsume);
+    audioConsumeCurrentBuffer();
+    DEBUG_TIMER_STOP(debugTimerAudioConsume);
+  };
+#if !defined(PCBPA01)
+  consume();
+#endif
 
   AudioBuffer * buffer;
   while ((buffer = buffersFifo.getEmptyBuffer()) != nullptr) {
@@ -692,6 +840,10 @@ void AudioQueue::wakeup()
       }
     }
 
+#if defined(PCBPA01)
+    size = max(size, mixNesSamples(buffer, fade));
+#endif
+
     // push the buffer if needed
     if (size > 0) {
       // TRACE("pushing buffer %p", buffer);
@@ -717,10 +869,15 @@ void AudioQueue::wakeup()
       // break the endless loop
       break;
     }
-    DEBUG_TIMER_START(debugTimerAudioConsume);
-    audioConsumeCurrentBuffer();
-    DEBUG_TIMER_STOP(debugTimerAudioConsume);
+#if !defined(PCBPA01)
+    consume();
+#endif
   }
+#if defined(PCBPA01)
+  // The PA01 starts circular DMA with two halves. Fill the FIFO before the
+  // driver primes both halves, or the second half plays 10 ms of silence.
+  consume();
+#endif
 }
 
 inline unsigned int getToneLength(uint16_t len)

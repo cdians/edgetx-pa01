@@ -37,6 +37,7 @@ class RadioFcSim : public Page
   uint32_t lastEmuTick = 0;
   uint32_t frameTime = 0;
   uint32_t fpsTick = 0;
+  uint32_t lastSaveTick = 0;
   uint32_t emulatedFrames = 0;
   uint32_t previousEmulatedFrames = 0;
   uint32_t displayedFrames = 0;

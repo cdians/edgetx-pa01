@@ -3,18 +3,21 @@
  * GPLv2 - based on InfoNES (kluoyun branch)
  *
  * Handles: ROM loading via FatFs, RGB565 frame output, pad input,
- *          silent APU stubs, memory helpers.
+ *          APU sound output and memory helpers.
  */
 
 #include "nes_system.h"
 
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 
 #include "ff.h"
+#include "hal/audio_driver.h"
 
 extern "C" {
 #include "InfoNES.h"
+#include "InfoNES_Mapper.h"
 #include "InfoNES_System.h"
 }
 
@@ -62,6 +65,87 @@ void InfoNES_PadState(DWORD* pdwPad1, DWORD* pdwPad2, DWORD* pdwSystem)
 
 static BYTE* s_romAlloc = nullptr;
 static BYTE* s_vromAlloc = nullptr;
+static BYTE* saveRam = nullptr;
+static BYTE* savedRam = nullptr;
+static unsigned saveRamSize = 0;
+static std::string savePath;
+
+static bool loadSaveRam(const char* romPath)
+{
+  if (!ROM_SRAM) return true;
+
+  const unsigned capacity = MapperNo == 5 ? MAP5_WRAM_SIZE : SRAM_SIZE;
+  unsigned size = SRAM_SIZE;
+  if ((NesHeader.byInfo2 & 0x0c) == 0x08) {
+    const unsigned shift = NesHeader.byReserve[2] >> 4;
+    if (!shift) return true;
+    size = 64u << shift;
+  }
+  if (size > capacity) return false;
+
+  savePath = romPath;
+  const auto separator = savePath.find_last_of("/\\");
+  const auto dot = savePath.find_last_of('.');
+  if (dot != std::string::npos && (separator == std::string::npos || dot > separator))
+    savePath.resize(dot);
+  savePath += ".sav";
+
+  saveRam = MapperNo == 5 ? Map5_Wram : SRAM;
+  savedRam = static_cast<BYTE*>(malloc(size));
+  if (!savedRam) return false;
+
+  FIL file;
+  FRESULT result = f_open(&file, savePath.c_str(), FA_READ);
+  if (result == FR_NO_FILE) {
+    // Recover the last complete save if power was lost during replacement.
+    result = f_open(&file, (savePath + ".bak").c_str(), FA_READ);
+  }
+  if (result == FR_OK) {
+    UINT bytes = 0;
+    const bool valid = f_size(&file) == size &&
+                       f_read(&file, saveRam, size, &bytes) == FR_OK && bytes == size;
+    if (f_close(&file) != FR_OK || !valid) return false;
+  } else if (result != FR_NO_FILE) {
+    return false;
+  }
+
+  saveRamSize = size;
+  memcpy(savedRam, saveRam, size);
+  return true;
+}
+
+bool nesSaveRam()
+{
+  if (!saveRamSize || memcmp(saveRam, savedRam, saveRamSize) == 0) return true;
+
+  const std::string temporary = savePath + ".tmp";
+  const std::string backup = savePath + ".bak";
+  FIL file;
+  if (f_open(&file, temporary.c_str(), FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) return false;
+  UINT bytes = 0;
+  const bool written = f_write(&file, saveRam, saveRamSize, &bytes) == FR_OK &&
+                       bytes == saveRamSize;
+  if (f_close(&file) != FR_OK || !written) return false;
+
+  FRESULT result = f_stat(savePath.c_str(), nullptr);
+  const bool havePrevious = result == FR_OK;
+  if (havePrevious) {
+    result = f_unlink(backup.c_str());
+    if (result != FR_OK && result != FR_NO_FILE) return false;
+    if (f_rename(savePath.c_str(), backup.c_str()) != FR_OK) return false;
+  } else if (result != FR_NO_FILE) {
+    return false;
+  }
+
+  if (f_rename(temporary.c_str(), savePath.c_str()) != FR_OK) {
+    if (havePrevious) f_rename(backup.c_str(), savePath.c_str());
+    return false;
+  }
+
+  memcpy(savedRam, saveRam, saveRamSize);
+  f_unlink(backup.c_str());
+  return true;
+}
 
 int InfoNES_ReadRom(const char* pszFileName)
 {
@@ -138,12 +222,19 @@ void InfoNES_ReleaseRom()
   free(s_vromAlloc);
   s_romAlloc = s_vromAlloc = nullptr;
   ROM = VROM = nullptr;
+  free(savedRam);
+  savedRam = saveRam = nullptr;
+  saveRamSize = 0;
+  savePath.clear();
 }
 
 int nesLoadRom(const char* path)
 {
   InfoNES_Init();
-  return InfoNES_Load(path);
+  if (InfoNES_Load(path) < 0) return -1;
+  if (loadSaveRam(path)) return 0;
+  InfoNES_Fin();
+  return NES_SAVE_LOAD_FAILED;
 }
 
 /*---------------------------------------------------------------------------*/
@@ -196,7 +287,67 @@ void InfoNES_DebugPrint(char*) {}
 void InfoNES_Wait() {}
 void InfoNES_MessageBox(const char*, ...) {}
 
+static bool soundEnabled = true;
+static unsigned sourceRate = 0;
+static unsigned samplePhase = 0;
+static int sampleArea = 0;
+static int dcLevel = 0;
+static int speakerLevel = 0;
+
+void nesSetSoundEnabled(bool enabled) { soundEnabled = enabled; }
+
 void InfoNES_SoundInit(void) {}
-int InfoNES_SoundOpen(int, int) { return 0; }
-void InfoNES_SoundClose(void) {}
-void InfoNES_SoundOutput(int, BYTE*, BYTE*, BYTE*, BYTE*, BYTE*) {}
+
+int InfoNES_SoundOpen(int, int sampleRate)
+{
+  sourceRate = sampleRate;
+  samplePhase = 0;
+  sampleArea = 0;
+  dcLevel = 0;
+  speakerLevel = 0;
+  if (soundEnabled) nesBeginSpeakerSamples();
+  return 0;
+}
+
+void InfoNES_SoundClose(void)
+{
+  nesClearSpeakerSamples();
+  sourceRate = 0;
+}
+
+void InfoNES_SoundOutput(int samples, BYTE* pulse1, BYTE* pulse2,
+                         BYTE* triangle, BYTE* noise, BYTE* dpcm)
+{
+  if (!soundEnabled || !sourceRate) return;
+
+  int16_t pcm[AUDIO_SAMPLE_RATE / 60 + 1];
+  unsigned count = 0;
+  for (int i = 0; i < samples; ++i) {
+    const int mixed = (pulse1[i] + pulse2[i]) * 12 + triangle[i] * 16 +
+                      noise[i] * 96 + dpcm[i] * 24;
+    // The APU channels are unipolar. Remove the DC component before mixing.
+    dcLevel += (mixed * 256 - dcLevel) / 128;
+    // Limit high-frequency energy and leave headroom for the PA01 speaker.
+    speakerLevel += (mixed * 256 - dcLevel - speakerLevel) / 2;
+    const int sample = speakerLevel * 3 / 1024;
+
+    // Average the input over each DAC sample, preserving the fractional tail
+    // across NES frames. This reduces aliasing from the square and noise waves.
+    unsigned width = AUDIO_SAMPLE_RATE;
+    while (width >= sourceRate - samplePhase) {
+      const unsigned remaining = sourceRate - samplePhase;
+      sampleArea += sample * static_cast<int>(remaining);
+      pcm[count++] = sampleArea / static_cast<int>(sourceRate);
+      width -= remaining;
+      samplePhase = 0;
+      sampleArea = 0;
+      if (count == sizeof(pcm) / sizeof(pcm[0])) {
+        nesQueueSpeakerSamples(pcm, count);
+        count = 0;
+      }
+    }
+    sampleArea += sample * static_cast<int>(width);
+    samplePhase += width;
+  }
+  if (count) nesQueueSpeakerSamples(pcm, count);
+}
