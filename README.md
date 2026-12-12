@@ -31,7 +31,8 @@
 | 版本 | 链接 | 产物 |
 | --- | --- | --- |
 | **最新版** | [Releases · latest](https://github.com/cdians/edgetx-pa01/releases/latest) | `pa01-cn-<日期>.uf2` / `.bin` |
-| 2026-12-11 | [pa01-20261211](https://github.com/cdians/edgetx-pa01/releases/tag/pa01-20261211) | 首个包含 FC 模拟器的稳定版 |
+| 2026-12-12 | [pa01-20261212](https://github.com/cdians/edgetx-pa01/releases/tag/pa01-20261212) | **推荐**：FC 模拟器支持音频与电池存档 |
+| 2026-12-11 | [pa01-20261211](https://github.com/cdians/edgetx-pa01/releases/tag/pa01-20261211) | 首个含 FC 模拟器的版本（无音频、无存档） |
 
 | 文件 | 用途 |
 | --- | --- |
